@@ -124,7 +124,9 @@ test('T3 adapter safely passes prompt via stdin and accepts JSON result',
     const prompt = 'Do not expand $(pwd) or `echo hi`';
     const response = await executeT3(project, { id: 'x', title: 'A', status: 'todo', prompt }, { requestId: 'y', execution: { workspace: 'root' } });
     assert.equal(response.status, 'completed');
-    assert.equal(response.reply, prompt);
+    assert.ok(response.reply?.includes('T3 Companion managed execution'));
+    assert.ok(response.reply?.endsWith(prompt));
+    assert.ok(response.reply?.includes('"requestId":"y"'));
     assert.equal(response.threadId, 'test-thread');
   } finally {
     if (previous === undefined) delete process.env.T3_COMPANION_T3_BIN;
@@ -197,6 +199,7 @@ test('T3 CLI receives the configured model, title and no injected shell parsing'
     assert.equal(args[args.indexOf('--provider') + 1], 'codex');
     assert.equal(args[args.indexOf('--model') + 1], 'gpt-6.1-sol');
     assert.equal(args.includes('--worktree'), false);
+    assert.equal(args.includes('--wait'), false);
   } finally {
     if (previous === undefined) delete process.env.T3_COMPANION_T3_BIN;
     else process.env.T3_COMPANION_T3_BIN = previous;
@@ -332,4 +335,40 @@ test('Runner rescans a waiting T3 thread, then follows open PR to merged Done', 
   assert.equal(record.changeRequests?.[0]?.state, 'merged');
   assert.equal(calls, 1, 'scanning must not re-run an agent task');
   assert.equal((await readTasks(project)).tasks[0].status, 'todo', 'Runner must never mutate task definitions');
+});
+
+test('duplicate pending requests for one task never launch twice in a scheduler pass', async t => {
+  const { project, home } = await sandbox(t);
+  await registerProject(project, home);
+  const task = await createTask(project, 'Duplicate', 'Do it');
+  const doc = await readTasks(project);
+  doc.tasks[0].executionRequests!.push({ requestId: 'duplicate', execution: { workspace: 'root' } });
+  await atomicWrite(filesFor(project).tasks, doc);
+  let calls = 0;
+  await runRunner({ home, once: true, execute: async () => {
+    calls++;
+    return { status: 'running', threadId: 'managed-thread' };
+  } });
+  const entries = (await readRuntime(project)).requests;
+  assert.equal(calls, 1);
+  assert.equal(entries[task.executionRequests![0].requestId].status, 'running');
+  assert.equal(entries.duplicate.status, 'cancelled');
+  await runRunner({ home, once: true, execute: async () => { calls++; return { status: 'completed' }; } });
+  assert.equal(calls, 1);
+});
+
+test('deleting a task collects terminal runtime but preserves live orphan reservations', async t => {
+  const { project, home } = await sandbox(t);
+  await registerProject(project, home);
+  const task = await createTask(project, 'Remove', 'Do it');
+  const id = task.executionRequests![0].requestId;
+  await runRunner({ home, once: true, execute: async () => ({ status: 'completed', threadId: 'finished' }) });
+  await atomicWrite(filesFor(project).tasks, { version: 1, tasks: [] });
+  const runtime = await readRuntime(project);
+  runtime.requests.orphan = { taskId: 'removed-active-task', status: 'running', threadId: 'still-running', startedAt: new Date().toISOString() };
+  await atomicWrite(filesFor(project).runtime, runtime);
+  await runRunner({ home, once: true, execute: async () => { throw new Error('must not dispatch'); } });
+  const after = await readRuntime(project);
+  assert.equal(after.requests[id], undefined);
+  assert.equal(after.requests.orphan.status, 'running');
 });

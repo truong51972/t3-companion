@@ -39,6 +39,8 @@ import {
   type TasksDocument,
   type RuntimeDocument,
   type TaskStatus,
+  hasOutstandingExecution,
+  getTaskExecution,
 } from '../shared/domain-types';
 import { Header } from './components/Header';
 import { BoardView } from './components/Kanban/BoardView';
@@ -574,23 +576,24 @@ function App() {
     if (!tabId || !environmentId || !currentProject || !recognized || page !== 'kanban') return;
     const hasOutstanding = tasks.tasks.some(task => {
       const latest = task.executionRequests?.at(-1);
-      if (!latest || task.statusOverride || task.status === 'done') return false;
-      const entry = runtime.requests[latest.requestId];
+      if (!latest) return false;
+      const entry = getTaskExecution(task, runtime);
       return (
         !entry ||
-        entry.status === 'dispatching' ||
+        hasOutstandingExecution(task, runtime) ||
         (Boolean(entry.threadId) &&
           ['human_review', 'awaiting_merge', 'in_progress'].includes(entry.workflowStage || ''))
       );
     });
     if (!hasOutstanding) return;
     let failures = 0;
+    let retryAfter = 0;
     let pending = false;
     const key = scopedKey.current;
     const project = currentProject;
     const selected = projectId;
-    const timer = setInterval(() => {
-      if (pending || document.visibilityState !== 'visible' || scopedKey.current !== key) return;
+    const poll = () => {
+      if (pending || Date.now() < retryAfter || document.visibilityState !== 'visible' || scopedKey.current !== key) return;
       pending = true;
       void readProjectJson<RuntimeDocument>(
         tabId,
@@ -603,16 +606,21 @@ function App() {
           if (scopedKey.current !== key || projectSelectionRef.current !== selected) return;
           const valid = validateRuntime(data);
           failures = 0;
+          retryAfter = 0;
           setRuntime(old => (JSON.stringify(old) === JSON.stringify(valid) ? old : valid));
         })
         .catch(() => {
-          if (++failures >= 2) clearInterval(timer);
+          retryAfter = Date.now() + Math.min(30_000, 2_000 * 2 ** Math.min(++failures, 4));
         })
         .finally(() => {
           pending = false;
         });
-    }, 15000);
-    return () => clearInterval(timer);
+    };
+    poll();
+    const timer = setInterval(poll, 3000);
+    const wake = () => { retryAfter = 0; poll(); };
+    document.addEventListener('visibilitychange', wake);
+    return () => { clearInterval(timer); document.removeEventListener('visibilitychange', wake); };
   }, [
     tabId,
     environmentId,
@@ -753,18 +761,30 @@ function App() {
   function requestDeleteTask(task: Task) {
     setConfirmation({
       title: 'Delete task?',
-      description: 'This removes the task from Companion Board. It does not delete T3 threads or Git worktrees.',
+      description: 'This removes the task and its finished Companion runtime history. Runner cleans it up on the next scan. T3 threads and Git worktrees are preserved. Queued or active executions must finish before deletion.',
       confirmLabel: 'Delete task',
       dangerous: true,
-      run: async () => mutateTask(
-        task.id,
-        d => ({ ...d, tasks: d.tasks.filter(t => t.id !== task.id) }),
-        task
-      ),
+      run: async () => {
+        if (!tabId || !environmentId || !currentProject) throw new Error('No project selected');
+        const latestRuntime = validateRuntime(await readProjectJson<RuntimeDocument>(
+          tabId, environmentId, currentProject.workspaceRoot, 'runtime.json', emptyRuntime()));
+        await mutateTask(task.id, d => {
+          const current = d.tasks.find(t => t.id === task.id);
+          if (current && hasOutstandingExecution(current, latestRuntime))
+            throw new Error('Cannot delete a task with a queued or active execution. Resolve it first.');
+          return { ...d, tasks: d.tasks.filter(t => t.id !== task.id) };
+        }, task);
+      },
     });
   }
 
+  const enqueueInFlight = useRef(new Set<string>());
   async function enqueue(task: Task) {
+    const key = scopedKey.current + ':' + projectId + ':' + task.id;
+    if (enqueueInFlight.current.has(key) || hasOutstandingExecution(task, runtime))
+      throw new Error('Task already has a queued or active execution.');
+    enqueueInFlight.current.add(key);
+    try {
     if (parsedRunner.installed && runnerHostAvailable)
       await manageRunner('add');
     await mutateTask(
@@ -773,6 +793,7 @@ function App() {
         ...document,
         tasks: document.tasks.map(t => {
           if (t.id !== task.id) return t;
+          if (hasOutstandingExecution(t, runtime)) throw new Error('Task already has a queued or active execution.');
           const config = structuredClone(t.execution || { workspace: 'auto' as const });
           return {
             ...t,
@@ -794,6 +815,7 @@ function App() {
     setNotice(ready
       ? 'Queued with saved task settings. Runner will dispatch when eligible.'
       : 'Queued with saved task settings. Verify Runner setup and registration in Overview.');
+    } finally { enqueueInFlight.current.delete(key); }
   }
 
   async function manageRunner(

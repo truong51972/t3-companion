@@ -30,6 +30,10 @@ test('skill stores execution settings on tasks and snapshots them only on queue'
   assert.deepEqual(first.value.execution, added.value.execution);
   const edited = run('set', '--id', added.value.id, '--base-ref', 'release');
   assert.equal(edited.status, 0, edited.stderr);
+  assert.notEqual(run('queue', '--id', added.value.id).status, 0, 'queued task cannot be queued again');
+  const runtimeFile = path.join(project, '.t3', 'runtime.json');
+  const requests = { [first.value.requestId]: { taskId: added.value.id, status: 'completed' } };
+  writeFileSync(runtimeFile, JSON.stringify({ version: 1, requests }));
   const second = run('queue', '--id', added.value.id);
   assert.equal(second.status, 0, second.stderr);
   assert.equal(first.value.execution.baseRef, 'origin/main', 'an earlier queue keeps its snapshot');
@@ -42,6 +46,8 @@ test('skill stores execution settings on tasks and snapshots them only on queue'
   assert.equal(root.status, 0, root.stderr);
   assert.equal(root.value.execution.workspace, 'root');
   assert.equal(root.value.execution.baseRef, undefined);
+  requests[second.value.requestId] = { taskId: added.value.id, status: 'completed' };
+  writeFileSync(runtimeFile, JSON.stringify({ version: 1, requests }));
   const third = run('queue', '--id', added.value.id);
   assert.equal(third.value.execution.workspace, 'root');
   const listed = run('list');
@@ -63,4 +69,16 @@ test('update status and reject invalid files without destroying data', t => {
   writeFileSync(file, '{broken');
   assert.notEqual(run('add', '--title', 'C', '--prompt', 'D').status, 0);
   assert.equal(readFileSync(file, 'utf8'), '{broken');
+});
+
+test('skill refuses deletion of outstanding executions and allows terminal task deletion', t => {
+  const { project, run } = fixture(t);
+  const task = run('add', '--title', 'A', '--prompt', 'B').value;
+  const request = run('queue', '--id', task.id).value;
+  assert.notEqual(run('remove', '--id', task.id).status, 0);
+  writeFileSync(path.join(project, '.t3', 'runtime.json'), JSON.stringify({ version: 1, requests: {
+    [request.requestId]: { taskId: task.id, status: 'completed' },
+  }}));
+  assert.equal(run('remove', '--id', task.id).status, 0);
+  assert.equal(run('list').value.tasks.length, 0);
 });

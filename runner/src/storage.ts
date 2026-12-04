@@ -4,14 +4,18 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export type TaskStatus = 'todo' | 'in_progress' | 'review' | 'awaiting_merge' | 'done';
-export type ExecutionStatus = 'dispatching' | 'completed' | 'blocked' | 'failed' | 'needs_reconciliation';
+export type ExecutionStatus = 'dispatching' | 'running' | 'completed' | 'blocked' | 'failed' | 'interrupted' | 'cancelled' | 'rolled_back' | 'needs_reconciliation';
 export type WorkspaceMode = 'auto' | 'root' | 'worktree';
 export interface TaskModelSelection { instanceId: string; model: string }
 export interface TaskExecutionSettings { workspace: WorkspaceMode; baseRef?: string; branch?: string; modelSelection?: TaskModelSelection; notBefore?: string }
 export interface ExecutionRequest { requestId: string; execution: TaskExecutionSettings }
 export interface Task { id: string; title: string; prompt: string; description?: string; status: TaskStatus; priority?: number; execution?: TaskExecutionSettings; executionRequests?: ExecutionRequest[] }
 export interface TaskDocument { version: 1; tasks: Task[] }
-export interface RuntimeRecord { taskId: string; status: ExecutionStatus; startedAt: string; finishedAt?: string; threadId?: string | null; runId?: string | null; error?: string | null; workflowStage?: import('./workflow.ts').WorkflowStage; pendingRequestCount?: number; changeRequests?: import('./workflow.ts').ChangeRequest[]; lastInspectedAt?: string }
+export interface RuntimeRecord { taskId: string; status: ExecutionStatus; startedAt: string; finishedAt?: string; threadId?: string | null; runId?: string | null; error?: string | null; workflowStage?: import('./workflow.ts').WorkflowStage; pendingRequestCount?: number; changeRequests?: import('./workflow.ts').ChangeRequest[]; lastInspectedAt?: string; lastSuccessfulInspectionAt?: string; inspectionError?: string | null; expectedWorkspace?: 'root' | 'worktree'; actualWorktreePath?: string | null; workspaceMismatch?: boolean; sourceStatus?: string; duplicateSuppressed?: boolean }
+export function isActiveExecution(entry: RuntimeRecord | undefined): boolean {
+  return !!entry && (['dispatching', 'running', 'blocked', 'needs_reconciliation'].includes(entry.status) ||
+    entry.workflowStage === 'in_progress');
+}
 export interface RuntimeDocument { version: 1; requests: Record<string, RuntimeRecord> }
 // Durable state lives beside Companion code, not in T3's global user directory.
 export const defaultHome = () => path.resolve(
@@ -116,7 +120,7 @@ export async function readRuntime(project: string): Promise<RuntimeDocument> {
   const file = filesFor(project).runtime; const data = await readJson(file, emptyRuntime());
   if (data?.version !== 1 || !data.requests || typeof data.requests !== 'object' || Array.isArray(data.requests) ||
       !Object.values(data.requests).every((r: any) => r && typeof r === 'object' && typeof r.taskId === 'string' &&
-        ['dispatching', 'completed', 'blocked', 'failed', 'needs_reconciliation'].includes(r.status))) {
+        ['dispatching', 'running', 'completed', 'blocked', 'failed', 'interrupted', 'cancelled', 'rolled_back', 'needs_reconciliation'].includes(r.status))) {
     throw new Error(`Invalid runtime contract: ${file}`);
   }
   return data;

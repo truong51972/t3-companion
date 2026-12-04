@@ -95,6 +95,7 @@ test('getTaskColumn projects status correctly from runtime record and manual ove
 
   assert.equal(getTaskColumn(task, runtime), 'in_progress');
 
+  runtime.requests['req-1']!.status = 'completed';
   runtime.requests['req-1']!.workflowStage = 'human_review';
   assert.equal(getTaskColumn(task, runtime), 'review');
 
@@ -104,9 +105,9 @@ test('getTaskColumn projects status correctly from runtime record and manual ove
   runtime.requests['req-1']!.workflowStage = 'done';
   assert.equal(getTaskColumn(task, runtime), 'done');
 
-  // Manual override takes precedence
+  // Managed terminal workflow takes precedence over a stale manual lane.
   const overriddenTask: Task = { ...task, status: 'review', statusOverride: true };
-  assert.equal(getTaskColumn(overriddenTask, runtime), 'review');
+  assert.equal(getTaskColumn(overriddenTask, runtime), 'done');
 });
 
 test('validateTasks and validateRuntime reject invalid payloads', () => {
@@ -136,4 +137,17 @@ test('task execution settings validate and remain separate from queued snapshots
       execution: { workspace: 'worktree', modelSelection: { instanceId: '', model: 'gpt' } } }] }] }));
   assert.throws(() => validateTasks({ ...configured,
     tasks: [{ ...configured.tasks[0], executionRequests: [{ requestId: 'old-request' }] }] }));
+});
+
+test('duplicate-suppressed history cannot hide a running or finished effective execution', () => {
+  const task: Task = { id: 't', title: 'T', prompt: 'P', status: 'todo',
+    executionRequests: [{ requestId: 'a', execution: { workspace: 'root' } }, { requestId: 'b', execution: { workspace: 'root' } }] };
+  const runtime: RuntimeDocument = { version: 1, requests: {
+    a: { taskId: 't', status: 'running', workflowStage: 'in_progress' },
+    b: { taskId: 't', status: 'cancelled', duplicateSuppressed: true },
+  }};
+  assert.equal(getTaskColumn(task, runtime), 'in_progress');
+  runtime.requests.a.status = 'completed';
+  runtime.requests.a.workflowStage = 'awaiting_merge';
+  assert.equal(getTaskColumn(task, runtime), 'awaiting_merge');
 });

@@ -4,7 +4,7 @@
 
 export type TaskStatus = 'todo' | 'in_progress' | 'review' | 'awaiting_merge' | 'done';
 
-export type ExecutionStatus = 'dispatching' | 'completed' | 'blocked' | 'failed' | 'needs_reconciliation';
+export type ExecutionStatus = 'dispatching' | 'running' | 'completed' | 'blocked' | 'failed' | 'interrupted' | 'cancelled' | 'rolled_back' | 'needs_reconciliation';
 
 export type WorkflowStage = 'in_progress' | 'human_review' | 'awaiting_merge' | 'done';
 
@@ -60,6 +60,13 @@ export interface RuntimeRecord {
   pendingRequestCount?: number;
   changeRequests?: ChangeRequest[];
   lastInspectedAt?: string;
+  lastSuccessfulInspectionAt?: string;
+  inspectionError?: string | null;
+  expectedWorkspace?: 'root' | 'worktree';
+  actualWorktreePath?: string | null;
+  workspaceMismatch?: boolean;
+  sourceStatus?: string;
+  duplicateSuppressed?: boolean;
 }
 
 export interface RuntimeDocument {
@@ -141,25 +148,38 @@ export function validateRuntime(data: unknown): RuntimeDocument {
 }
 
 export function getTaskExecution(task: Task, runtime: RuntimeDocument): RuntimeRecord | null {
-  const req = task.executionRequests?.at(-1);
-  return req ? runtime.requests[req.requestId] || null : null;
+  const requests = [...(task.executionRequests || [])].reverse();
+  const entries = requests.map(req => runtime.requests[req.requestId]);
+  const active = entries.find(entry => entry && (['dispatching','running','blocked','needs_reconciliation'].includes(entry.status) ||
+    entry.workflowStage === 'in_progress'));
+  if (active) return active;
+  // A rejected duplicate is historical diagnostics, not the effective execution.
+  const effective = requests.find(req => !runtime.requests[req.requestId]?.duplicateSuppressed);
+  return effective ? runtime.requests[effective.requestId] || null : null;
+}
+
+export function hasOutstandingExecution(task: Task, runtime: RuntimeDocument): boolean {
+  return (task.executionRequests || []).some(request => {
+    const entry = runtime.requests[request.requestId];
+    return !entry || ['dispatching', 'running', 'blocked', 'needs_reconciliation'].includes(entry.status) ||
+      entry.workflowStage === 'in_progress';
+  });
 }
 
 export function getTaskColumn(task: Task, runtime: RuntimeDocument): TaskStatus {
-  if (task.statusOverride || task.status === 'done' || task.status === 'review' || task.status === 'awaiting_merge') {
-    return task.status;
-  }
   const execution = getTaskExecution(task, runtime);
-  if (execution?.workflowStage === 'done') return 'done';
-  if (execution?.workflowStage === 'awaiting_merge') return 'awaiting_merge';
-  if (execution?.workflowStage === 'human_review') return 'review';
-  if (execution?.workflowStage === 'in_progress') return 'in_progress';
-  const status = execution?.status;
-  if (status === 'dispatching') return 'in_progress';
-  if (status === 'completed' || status === 'blocked' || status === 'failed' || status === 'needs_reconciliation') {
-    return 'review';
-  }
-  return task.status;
+  if (!execution) return task.statusOverride ? task.status : (task.executionRequests?.length ? 'todo' : task.status);
+  if (execution.workspaceMismatch) return 'review';
+  // Runtime owns an active managed task, regardless of an earlier manual move.
+  if (execution.workflowStage === 'in_progress') return 'in_progress';
+  if (execution.workflowStage === 'human_review' && execution.status === 'blocked') return 'review';
+  if (execution.status === 'dispatching' || execution.status === 'running') return 'in_progress';
+  // A manual Done is explicit human acceptance, but may not hide an active run.
+  if (task.statusOverride && task.status === 'done' && execution.status !== 'needs_reconciliation') return 'done';
+  if (execution.workflowStage === 'done') return 'done';
+  if (execution.workflowStage === 'awaiting_merge') return 'awaiting_merge';
+  if (execution.workflowStage === 'human_review') return 'review';
+  return 'review';
 }
 
 export interface ParsedRunnerState {

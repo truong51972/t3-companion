@@ -9,7 +9,7 @@ export const RUNNER_CAPABILITIES = {
   workspaces: ['root', 'auto', 'worktree'],
   existingWorktreeDispatch: false,
   modelSelection: 'provider-instance-and-model',
-  threadLinkOnLaunch: false,
+  threadLinkOnLaunch: true,
   maxConcurrent: 3,
 } as const;
 
