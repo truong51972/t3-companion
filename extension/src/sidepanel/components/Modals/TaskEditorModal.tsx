@@ -333,8 +333,10 @@ export function TaskEditorModal({
                 </select>
               </label>
               <label>Status
-                <select value={draft.status} onChange={e =>
-                  setDraft({ ...draft, status: e.target.value as TaskStatus, statusOverride: true })}>
+                <select value={draft.statusOverride ? draft.status : 'auto'} onChange={e =>
+                  setDraft(e.target.value === 'auto' ? { ...draft, statusOverride: false }
+                    : { ...draft, status: e.target.value as TaskStatus, statusOverride: true })}>
+                  <option value="auto">Automatic (Runner)</option>
                   {BOARD_COLUMNS.map(c => <option key={c.key} value={c.key}>{c.name}</option>)}
                 </select>
               </label>

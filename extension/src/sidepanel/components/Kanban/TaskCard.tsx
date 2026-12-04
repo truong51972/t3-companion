@@ -1,5 +1,5 @@
 import React from 'react';
-import { BOARD_COLUMNS, getTaskColumn, getTaskExecution, type Task, type TaskStatus, type RuntimeDocument } from '../../../shared/domain-types';
+import { BOARD_COLUMNS, getTaskColumn, getTaskExecution, hasOutstandingExecution, type Task, type TaskStatus, type RuntimeDocument } from '../../../shared/domain-types';
 import type { DragDropHint } from '../../../shared/board-move';
 
 export function TaskCard({
@@ -103,7 +103,10 @@ export function TaskCard({
                 'execution-status ' + (execution?.workflowStage || execution?.status || 'queued')
               }
             >
-              {execution?.workflowStage === 'human_review'
+              {execution?.status && ['failed','interrupted','cancelled','rolled_back','needs_reconciliation'].includes(execution.status)
+                ? execution.status.replaceAll('_', ' ')
+                : execution?.workspaceMismatch ? 'Workspace mismatch'
+                : execution?.workflowStage === 'human_review'
                 ? 'Needs input / review'
                 : execution?.workflowStage?.replaceAll('_', ' ') ||
                   execution?.status?.replaceAll('_', ' ') ||
@@ -129,10 +132,10 @@ export function TaskCard({
       <div className="task-footer">
         <button
           className="queue-button"
-          disabled={busy}
+          disabled={busy || hasOutstandingExecution(task, runtime)}
           onClick={() => onRequestExecution(task)}
         >
-          Run / Queue
+          {hasOutstandingExecution(task, runtime) ? (queued ? 'Queued' : 'Execution active') : execution ? 'Rerun' : 'Run / Queue'}
         </button>
         <button type="button" className="task-details-shortcut"
           aria-label={'View details for ' + task.title}

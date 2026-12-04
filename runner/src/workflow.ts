@@ -9,6 +9,9 @@ export type ThreadInspection = {
   stage: WorkflowStage;
   pendingRequestCount: number;
   changeRequests: ChangeRequest[];
+  sourceStatus?: string;
+  worktreePath?: string | null;
+  error?: string | null;
 };
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -43,9 +46,10 @@ export function projectThreadInspection(payload: unknown): ThreadInspection | nu
   }
   if (count > 0) return { stage: 'human_review', pendingRequestCount: count, changeRequests: requests };
   const status = thread.status;
-  if (status === 'running' || status === 'pending' || status === 'queued' || status === 'starting') {
+  if (status === 'running' || status === 'pending' || status === 'queued' || status === 'starting' || status === 'preparing') {
     return { stage: 'in_progress', pendingRequestCount: 0, changeRequests: requests };
   }
+  if (status === 'waiting' || status === 'waiting_for_input' || status === 'blocked') return { stage: 'human_review', pendingRequestCount: count, changeRequests: requests };
   if (status !== 'completed' && status !== 'idle' && status !== 'failed' &&
       status !== 'cancelled' && status !== 'interrupted' && status !== 'rolled_back') return null;
   if (status !== 'completed' && status !== 'idle') {

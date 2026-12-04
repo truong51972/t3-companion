@@ -159,6 +159,16 @@ async function main() {
       throw new Error('Execution options belong to the task. Use add/set before queue.');
     }
     const task = get(doc, opt.id);
+    const runtime = await fs.readFile(path.join(project, '.t3', 'runtime.json'), 'utf8').then(JSON.parse).catch(error => {
+      if (error.code === 'ENOENT') return { version: 1, requests: {} };
+      throw error;
+    });
+    if (runtime?.version !== 1 || !runtime.requests || typeof runtime.requests !== 'object' || Array.isArray(runtime.requests))
+      throw new Error('Invalid runtime.json; cannot verify queue eligibility');
+    if ((task.executionRequests || []).some(request => {
+      const entry = runtime.requests[request.requestId];
+      return !entry || ['dispatching','running','blocked','needs_reconciliation'].includes(entry.status) || entry.workflowStage === 'in_progress';
+    })) throw new Error('Task already has a queued or active execution');
     const execution = structuredClone(task.execution || { workspace: 'auto' });
     if (!validExecution(execution)) throw new Error('Invalid saved task execution settings');
     const request = { requestId: randomUUID(), execution };

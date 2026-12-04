@@ -1,6 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import { handleDialogBackdrop } from '../Common';
-import { getTaskColumn, type Task, type RuntimeDocument } from '../../../shared/domain-types';
+import { getTaskColumn, hasOutstandingExecution, type Task, type RuntimeDocument } from '../../../shared/domain-types';
 
 export function TaskDetailsModal({
   task,
@@ -117,7 +117,9 @@ export function TaskDetailsModal({
               <div className="request-row" key={request.requestId}>
                 <div className="request-info">
                   <span className="execution-status">
-                    {execution?.workflowStage === 'human_review'
+                    {execution?.status && ['failed','interrupted','cancelled','rolled_back','needs_reconciliation'].includes(execution.status)
+                      ? execution.status.replaceAll('_', ' ')
+                      : execution?.workflowStage === 'human_review'
                       ? 'Human review'
                       : execution?.workflowStage?.replaceAll('_', ' ') ||
                         execution?.status?.replaceAll('_', ' ') ||
@@ -146,6 +148,8 @@ export function TaskDetailsModal({
                       Not before: {new Date(request.execution.notBefore).toLocaleString()}
                     </span>
                   )}
+                  {execution?.actualWorktreePath && <span className="muted">Actual checkout: {execution.actualWorktreePath}</span>}
+                  {execution?.inspectionError && <span className="request-error">State may be stale: {execution.inspectionError}</span>}
                   {execution?.error && <span className="request-error">{execution.error}</span>}
                 </div>
                 {execution?.threadId && url && (
@@ -170,7 +174,7 @@ export function TaskDetailsModal({
             ({ execution }) => execution?.status === 'dispatching' && !execution.threadId
           ) && (
             <p className="muted">
-              Runner records a thread ID after the T3 CLI returns. An active execution may not have a link yet.
+              Runner is launching this execution. The thread link is recorded as soon as launch returns.
             </p>
           )}
         </div>
@@ -198,13 +202,13 @@ export function TaskDetailsModal({
         </button>
         <button
           className="primary"
-          disabled={busy}
+          disabled={busy || hasOutstandingExecution(task, runtime)}
           onClick={() => {
             onClose();
             onQueue(task);
           }}
         >
-          Queue execution
+          {hasOutstandingExecution(task, runtime) ? 'Execution outstanding' : requests.length ? 'Rerun' : 'Queue execution'}
         </button>
       </div>
     </dialog>

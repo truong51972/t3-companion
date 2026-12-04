@@ -95,6 +95,7 @@ test('getTaskColumn projects status correctly from runtime record and manual ove
 
   assert.equal(getTaskColumn(task, runtime), 'in_progress');
 
+  runtime.requests['req-1']!.status = 'completed';
   runtime.requests['req-1']!.workflowStage = 'human_review';
   assert.equal(getTaskColumn(task, runtime), 'review');
 
@@ -104,9 +105,9 @@ test('getTaskColumn projects status correctly from runtime record and manual ove
   runtime.requests['req-1']!.workflowStage = 'done';
   assert.equal(getTaskColumn(task, runtime), 'done');
 
-  // Manual override takes precedence
+  // Managed terminal workflow takes precedence over a stale manual lane.
   const overriddenTask: Task = { ...task, status: 'review', statusOverride: true };
-  assert.equal(getTaskColumn(overriddenTask, runtime), 'review');
+  assert.equal(getTaskColumn(overriddenTask, runtime), 'done');
 });
 
 test('validateTasks and validateRuntime reject invalid payloads', () => {

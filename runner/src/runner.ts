@@ -4,10 +4,10 @@ import { execFile, spawn, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { projectThreadInspection, type ThreadInspection } from './workflow.ts';
 import { requireT3Cli } from './t3-cli.ts';
-import { defaultHome, listProjects, readTasks, readRuntime, saveRuntime, readRunnerSettings, atomicWrite } from './storage.ts';
+import { defaultHome, listProjects, readTasks, readRuntime, saveRuntime, readRunnerSettings, atomicWrite, isActiveExecution } from './storage.ts';
 import type { Task, ExecutionRequest } from './storage.ts';
 import { acquire, release, status, requestStop, stopFile } from './lock.ts';
-import { reconcileProject, type InspectThread } from './reconciler.ts';
+import { reconcileProject, applyInspection, type InspectThread } from './reconciler.ts';
 
 export { status, requestStop };
 export type { InspectThread };
@@ -21,7 +21,11 @@ export const inspectT3Thread: InspectThread = async (project, threadId) => {
     const { stdout } = await inspectExec(await requireT3Cli(),
       ['thread', 'show', threadId, '--messages', '1', '--json'],
       { cwd: project, encoding: 'utf8', timeout: 9000, maxBuffer: 2 * 1024 * 1024, windowsHide: true });
-    return projectThreadInspection(JSON.parse(stdout));
+    const payload = JSON.parse(stdout);
+    const observed = projectThreadInspection(payload);
+    return observed && { ...observed, sourceStatus: payload.thread.status,
+      ...(payload.thread.worktreePath === null || typeof payload.thread.worktreePath === 'string' ? { worktreePath: payload.thread.worktreePath } : {}),
+      ...(typeof payload.error === 'string' ? { error: payload.error } : {}) };
   } catch {
     return null; // an unreachable T3 host is unknown, never proof of completion/merge
   }
@@ -64,10 +68,23 @@ export function workspaceBaseFor(project: string, request: ExecutionRequest): st
   return branch;
 }
 
-export type Execute = (project: string, task: Task, request: ExecutionRequest) => Promise<{ status: 'completed' | 'blocked' | 'failed'; threadId?: string | null; runId?: string | null; reply?: string | null; error?: string | null }>;
+export function buildExecutionPrompt(project: string, task: Task, request: ExecutionRequest): string {
+  const context = JSON.stringify({ taskId: task.id, requestId: request.requestId, projectRoot: project,
+    workspace: request.execution.workspace, title: task.title });
+  return [
+    '## T3 Companion managed execution',
+    'This thread was launched by T3 Companion for one managed task.',
+    'Execution metadata: ' + context,
+    'Follow project instructions and the T3 Companion skill if available. Keep the assigned scope.',
+    'Use T3 native requests for human input; report blockers, progress and test results in this thread.',
+    'Link any pull request using T3 native PR metadata when available. Do not edit .t3/runtime.json, change your own Board status, or queue another execution of this task. Runner owns lifecycle transitions.',
+    '', '## Assigned user task', task.prompt,
+  ].join('\n');
+}
+export type Execute = (project: string, task: Task, request: ExecutionRequest) => Promise<{ status: import('./storage.ts').ExecutionStatus; threadId?: string | null; runId?: string | null; reply?: string | null; error?: string | null }>;
 export const executeT3: Execute = async (project, task, request) => {
   const cli = await requireT3Cli();
-  const args = ['thread', 'start', project, '-', '--wait', '--json', '--title', task.title];
+  const args = ['thread', 'start', project, '-', '--json', '--title', task.title];
   const base = workspaceBaseFor(project, request);
   if (base) args.push('--worktree', base);
   // T3's native CLI supports provider/model as a pair; never guess or use UI labels.
@@ -89,12 +106,15 @@ export const executeT3: Execute = async (project, task, request) => {
       let response: any;
       try { response = JSON.parse(text); }
       catch { response = { error: err || text.trim() || `T3 exit ${code}` }; }
-      const status = code === 2 && response.status === 'waiting' ? 'blocked' :
-        code === 0 && response.status === 'completed' ? 'completed' : 'failed';
+      const terminal = ['completed', 'failed', 'interrupted', 'cancelled', 'rolled_back'];
+      const status = code === 0 && typeof response.threadId === 'string' && response.status === undefined
+        ? 'running' : response.status === 'waiting' ? 'blocked'
+        : terminal.includes(response.status) ? response.status
+        : response.threadId ? 'needs_reconciliation' : 'failed';
       resolve({ status, threadId: response.threadId || null, runId: response.runId || null,
         reply: response.reply ?? null, error: response.error || (status === 'failed' ? err || `T3 exit ${code}` : null) });
     });
-    proc.stdin.end(task.prompt);
+    proc.stdin.end(buildExecutionPrompt(project, task, request));
   });
 };
 
@@ -153,28 +173,66 @@ export async function runRunner({ home = defaultHome(), once = false, intervalMs
       const poolLimit = concurrency ?? settings.maxConcurrent;
       const cycleMs = intervalMs ?? settings.scanIntervalMs;
       const projects = await listProjects(home);
+      // A non-blocking CLI returns before the agent stops. Rebuild reservations
+      // from durable state on every pass, including executions from a prior PID.
+      const occupied = new Set(active.keys());
+      const durableRootProjects = new Set<string>();
       let scanErrors = 0;
+      for (const project of projects) {
+        try {
+          const snapshot = await readRuntime(project);
+          for (const [requestId, entry] of Object.entries(snapshot.requests)) {
+            if (!isActiveExecution(entry)) continue;
+            occupied.add(`${project}:${requestId}`);
+            // Unknown legacy workspace is conservatively treated as shared.
+            if (entry.expectedWorkspace !== 'worktree' || entry.workspaceMismatch)
+              durableRootProjects.add(project);
+          }
+        } catch (error) {
+          scanErrors++;
+          console.error(`Cannot read runtime reservations for ${project}: ${String(error)}`);
+        }
+      }
       for (const project of projects) {
         if (stopping) break; // PR/input reconciliation continues while the pool is full
         try {
           const tasks = await readTasks(project); const runtime = await readRuntime(project);
           for (const task of tasks.tasks) for (const request of task.executionRequests || []) {
-            if (active.size >= poolLimit || stopping) break;
+            if (stopping) break;
             if (await fs.stat(stopFile(home)).then(() => true, () => false)) { stopping = true; break; }
             if (runtime.requests[request.requestId]) continue;
+            // Old clients or competing writers may still append duplicate IDs.
+            // Never launch a second request while this task has a live execution.
+            if ((task.executionRequests || []).some(other => other.requestId !== request.requestId &&
+              isActiveExecution(runtime.requests[other.requestId]))) {
+              const cancelled = { taskId: task.id, status: 'cancelled' as const,
+                startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(),
+                error: 'Duplicate request suppressed: task already has an outstanding execution.' };
+              await updateRuntime(project, current => {
+                if (current.requests[request.requestId]) return false;
+                current.requests[request.requestId] = cancelled;
+              });
+              runtime.requests[request.requestId] = cancelled;
+              continue;
+            }
+            if (occupied.size >= poolLimit) continue;
             const notBefore = request.execution.notBefore;
             if (notBefore && (Number.isNaN(Date.parse(notBefore)) || Date.parse(notBefore) > Date.now())) continue;
             const workspace = request.execution.workspace;
             const sharedCheckout = workspace === 'root' ||
               (workspace === 'auto' && gitOutput(project, ['rev-parse', '--is-inside-work-tree']) !== 'true');
-            if (sharedCheckout && nonWorktreeProjects.has(project)) continue;
+            if (sharedCheckout && (nonWorktreeProjects.has(project) || durableRootProjects.has(project))) continue;
             const id = `${project}:${request.requestId}`;
+            const claim = { taskId: task.id, status: 'dispatching' as const, startedAt: new Date().toISOString(),
+              expectedWorkspace: sharedCheckout ? 'root' as const : 'worktree' as const };
             const claimed = await updateRuntime(project, current => {
               if (current.requests[request.requestId]) return false;
-              current.requests[request.requestId] = { taskId: task.id, status: 'dispatching', startedAt: new Date().toISOString() };
+              current.requests[request.requestId] = claim;
             });
             if (!claimed) continue;
-            runtime.requests[request.requestId] = { taskId: task.id, status: 'dispatching', startedAt: new Date().toISOString() };
+            runtime.requests[request.requestId] = claim;
+            occupied.add(id);
+            if (sharedCheckout) durableRootProjects.add(project);
             // The durable intent has been written before any T3 CLI side effect.
             if (sharedCheckout) nonWorktreeProjects.add(project);
             const operation = (async () => {
@@ -183,18 +241,24 @@ export async function runRunner({ home = defaultHome(), once = false, intervalMs
                 // Full agent replies belong in T3 threads, not the Side Panel's
                 // repeatedly-read runtime.json. Keep only execution metadata.
                 const { reply: _reply, ...summary } = result;
-                // The first projection may already expose the linked PR, so
-                // use it immediately. Subsequent scans follow merges and input.
-                const observed = result.threadId && inspectThread
-                  ? await inspectThread(project, result.threadId).catch(() => null) : null;
+                // Persist launch identity before inspecting the thread. A crash
+                // after this write can be reconciled without creating another thread.
                 await updateRuntime(project, updated => {
                   updated.requests[request.requestId] = {
-                    ...updated.requests[request.requestId], ...summary, finishedAt: new Date().toISOString(),
-                    workflowStage: observed?.stage ?? 'human_review',
-                    ...(observed ? { pendingRequestCount: observed.pendingRequestCount,
-                      changeRequests: observed.changeRequests, lastInspectedAt: new Date().toISOString() } : {}),
+                    ...updated.requests[request.requestId], ...summary,
+                    ...(result.status === 'running' || result.status === 'blocked' || result.status === 'needs_reconciliation'
+                      ? {} : { finishedAt: new Date().toISOString() }),
+                    workflowStage: result.status === 'running' ? 'in_progress' : 'human_review',
                   };
                 });
+                if (result.threadId && inspectThread) {
+                  const observed = await inspectThread(project, result.threadId).catch(() => null);
+                  await updateRuntime(project, updated => {
+                    const entry = updated.requests[request.requestId];
+                    if (entry.threadId !== result.threadId) return false;
+                    applyInspection(entry, observed, new Date().toISOString());
+                  });
+                }
               } catch (error) {
                 await updateRuntime(project, updated => {
                   updated.requests[request.requestId] = { ...updated.requests[request.requestId], status: 'failed', workflowStage: 'human_review', error: String(error), finishedAt: new Date().toISOString() };
@@ -213,7 +277,7 @@ export async function runRunner({ home = defaultHome(), once = false, intervalMs
       // Heartbeat belongs to this runner PID; a stale file never proves liveness.
       await atomicWrite(path.join(home, 'health.json'), {
         pid: process.pid, lastScanAt: new Date().toISOString(),
-        scannedProjects: projects.length, activeExecutions: active.size, scanErrors,
+        scannedProjects: projects.length, activeExecutions: occupied.size, scanErrors,
       }).catch(error => console.error('Runner heartbeat: ' + String(error)));
       if (once) break;
       await sleep(cycleMs);
