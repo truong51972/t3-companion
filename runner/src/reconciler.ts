@@ -52,7 +52,8 @@ export async function reconcileProject(
 ) {
   const snapshot = await readRuntime(project);
   const tasks = await readTasks(project);
-  const currentRequestIds = new Set(tasks.tasks.map(task => task.executionRequests?.at(-1)?.requestId).filter(Boolean));
+  const currentRequestIds = new Set(tasks.tasks.map(task => [...(task.executionRequests || [])].reverse()
+    .find(request => !snapshot.requests[request.requestId]?.duplicateSuppressed)?.requestId).filter(Boolean));
   const now = Date.now();
   const items = Object.entries(snapshot.requests)
     .filter(([id, entry]) => (isActiveExecution(entry) || currentRequestIds.has(id)) && Boolean(entry.threadId) &&

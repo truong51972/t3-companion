@@ -86,3 +86,7 @@ into the new data directory without overwriting newer state. Project-local
 without an `execution` snapshot must be migrated before dispatch; they
 are rejected by the current v1 validator instead of being executed under
 ambiguous workspace defaults.
+
+## Task deletion and runtime garbage collection
+
+Board and Agent Skill reject deleting a task with an outstanding queued, running, blocked, dispatching or ambiguous execution. Deleting a terminal task removes the task definition; on the next Runner scan, Runner deletes its terminal runtime records atomically. T3 threads and Git worktrees are never deleted. External edits that remove live task definitions leave active/unknown runtime reservations intact until reconciled; invalid or missing tasks.json is never treated as authorization to purge runtime. Cleanup requires a running Runner and a registered project.

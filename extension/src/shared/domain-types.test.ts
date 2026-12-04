@@ -138,3 +138,16 @@ test('task execution settings validate and remain separate from queued snapshots
   assert.throws(() => validateTasks({ ...configured,
     tasks: [{ ...configured.tasks[0], executionRequests: [{ requestId: 'old-request' }] }] }));
 });
+
+test('duplicate-suppressed history cannot hide a running or finished effective execution', () => {
+  const task: Task = { id: 't', title: 'T', prompt: 'P', status: 'todo',
+    executionRequests: [{ requestId: 'a', execution: { workspace: 'root' } }, { requestId: 'b', execution: { workspace: 'root' } }] };
+  const runtime: RuntimeDocument = { version: 1, requests: {
+    a: { taskId: 't', status: 'running', workflowStage: 'in_progress' },
+    b: { taskId: 't', status: 'cancelled', duplicateSuppressed: true },
+  }};
+  assert.equal(getTaskColumn(task, runtime), 'in_progress');
+  runtime.requests.a.status = 'completed';
+  runtime.requests.a.workflowStage = 'awaiting_merge';
+  assert.equal(getTaskColumn(task, runtime), 'awaiting_merge');
+});

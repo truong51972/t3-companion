@@ -70,3 +70,15 @@ test('update status and reject invalid files without destroying data', t => {
   assert.notEqual(run('add', '--title', 'C', '--prompt', 'D').status, 0);
   assert.equal(readFileSync(file, 'utf8'), '{broken');
 });
+
+test('skill refuses deletion of outstanding executions and allows terminal task deletion', t => {
+  const { project, run } = fixture(t);
+  const task = run('add', '--title', 'A', '--prompt', 'B').value;
+  const request = run('queue', '--id', task.id).value;
+  assert.notEqual(run('remove', '--id', task.id).status, 0);
+  writeFileSync(path.join(project, '.t3', 'runtime.json'), JSON.stringify({ version: 1, requests: {
+    [request.requestId]: { taskId: task.id, status: 'completed' },
+  }}));
+  assert.equal(run('remove', '--id', task.id).status, 0);
+  assert.equal(run('list').value.tasks.length, 0);
+});

@@ -66,6 +66,7 @@ export interface RuntimeRecord {
   actualWorktreePath?: string | null;
   workspaceMismatch?: boolean;
   sourceStatus?: string;
+  duplicateSuppressed?: boolean;
 }
 
 export interface RuntimeDocument {
@@ -147,8 +148,14 @@ export function validateRuntime(data: unknown): RuntimeDocument {
 }
 
 export function getTaskExecution(task: Task, runtime: RuntimeDocument): RuntimeRecord | null {
-  const req = task.executionRequests?.at(-1);
-  return req ? runtime.requests[req.requestId] || null : null;
+  const requests = [...(task.executionRequests || [])].reverse();
+  const entries = requests.map(req => runtime.requests[req.requestId]);
+  const active = entries.find(entry => entry && (['dispatching','running','blocked','needs_reconciliation'].includes(entry.status) ||
+    entry.workflowStage === 'in_progress'));
+  if (active) return active;
+  // A rejected duplicate is historical diagnostics, not the effective execution.
+  const effective = requests.find(req => !runtime.requests[req.requestId]?.duplicateSuppressed);
+  return effective ? runtime.requests[effective.requestId] || null : null;
 }
 
 export function hasOutstandingExecution(task: Task, runtime: RuntimeDocument): boolean {

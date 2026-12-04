@@ -165,3 +165,5 @@ Before upgrading, stop the old Runner and manually copy `projects.json` and
 state. Do not copy locks, stop signals or heartbeat files.
 The optional `T3_COMPANION_HOME` variable overrides the default runtime home.
 Per-project `.t3/tasks.json` and `.t3/runtime.json` remain unchanged.
+
+Deleting a finished task removes its Companion runtime history on the next registered-project Runner scan, without deleting T3 threads or Git worktrees. Queued or active tasks must be resolved before deletion.

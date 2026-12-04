@@ -4,7 +4,7 @@ import { execFile, spawn, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { projectThreadInspection, type ThreadInspection } from './workflow.ts';
 import { requireT3Cli } from './t3-cli.ts';
-import { defaultHome, listProjects, readTasks, readRuntime, saveRuntime, readRunnerSettings, atomicWrite, isActiveExecution } from './storage.ts';
+import { defaultHome, listProjects, readTasks, readRuntime, saveRuntime, readRunnerSettings, atomicWrite, isActiveExecution, filesFor } from './storage.ts';
 import type { Task, ExecutionRequest } from './storage.ts';
 import { acquire, release, status, requestStop, stopFile } from './lock.ts';
 import { reconcileProject, applyInspection, type InspectThread } from './reconciler.ts';
@@ -207,6 +207,7 @@ export async function runRunner({ home = defaultHome(), once = false, intervalMs
               isActiveExecution(runtime.requests[other.requestId]))) {
               const cancelled = { taskId: task.id, status: 'cancelled' as const,
                 startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(),
+                duplicateSuppressed: true,
                 error: 'Duplicate request suppressed: task already has an outstanding execution.' };
               await updateRuntime(project, current => {
                 if (current.requests[request.requestId]) return false;
@@ -273,6 +274,24 @@ export async function runRunner({ home = defaultHome(), once = false, intervalMs
         try {
           if (inspectThread) await reconcileProject(project, inspectThread, updateRuntime);
         } catch (error) { scanErrors++; console.error(`Status scan failed for ${project}: ${String(error)}`); }
+        // Runner is the sole runtime writer. Do not collect active or ambiguous
+        // executions, even if a task was removed externally. Never delete T3 threads.
+        try {
+          const taskFileExists = await fs.stat(filesFor(project).tasks).then(s => s.isFile(), () => false);
+          if (taskFileExists) {
+            const liveTasks = await readTasks(project);
+            const liveIds = new Set(liveTasks.tasks.map(task => task.id));
+            await updateRuntime(project, current => {
+              let changed = false;
+              for (const [id, entry] of Object.entries(current.requests)) {
+                if (liveIds.has(entry.taskId) || isActiveExecution(entry) || active.has(`${project}:${id}`)) continue;
+                delete current.requests[id];
+                changed = true;
+              }
+              return changed;
+            });
+          }
+        } catch (error) { scanErrors++; console.error(`Runtime cleanup failed for ${project}: ${String(error)}`); }
       }
       // Heartbeat belongs to this runner PID; a stale file never proves liveness.
       await atomicWrite(path.join(home, 'health.json'), {

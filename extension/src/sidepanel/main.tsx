@@ -40,6 +40,7 @@ import {
   type RuntimeDocument,
   type TaskStatus,
   hasOutstandingExecution,
+  getTaskExecution,
 } from '../shared/domain-types';
 import { Header } from './components/Header';
 import { BoardView } from './components/Kanban/BoardView';
@@ -576,7 +577,7 @@ function App() {
     const hasOutstanding = tasks.tasks.some(task => {
       const latest = task.executionRequests?.at(-1);
       if (!latest) return false;
-      const entry = runtime.requests[latest.requestId];
+      const entry = getTaskExecution(task, runtime);
       return (
         !entry ||
         hasOutstandingExecution(task, runtime) ||
@@ -760,14 +761,20 @@ function App() {
   function requestDeleteTask(task: Task) {
     setConfirmation({
       title: 'Delete task?',
-      description: 'This removes the task from Companion Board. It does not delete T3 threads or Git worktrees.',
+      description: 'This removes the task and its finished Companion runtime history. Runner cleans it up on the next scan. T3 threads and Git worktrees are preserved. Queued or active executions must finish before deletion.',
       confirmLabel: 'Delete task',
       dangerous: true,
-      run: async () => mutateTask(
-        task.id,
-        d => ({ ...d, tasks: d.tasks.filter(t => t.id !== task.id) }),
-        task
-      ),
+      run: async () => {
+        if (!tabId || !environmentId || !currentProject) throw new Error('No project selected');
+        const latestRuntime = validateRuntime(await readProjectJson<RuntimeDocument>(
+          tabId, environmentId, currentProject.workspaceRoot, 'runtime.json', emptyRuntime()));
+        await mutateTask(task.id, d => {
+          const current = d.tasks.find(t => t.id === task.id);
+          if (current && hasOutstandingExecution(current, latestRuntime))
+            throw new Error('Cannot delete a task with a queued or active execution. Resolve it first.');
+          return { ...d, tasks: d.tasks.filter(t => t.id !== task.id) };
+        }, task);
+      },
     });
   }
 

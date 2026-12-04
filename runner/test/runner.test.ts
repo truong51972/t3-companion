@@ -356,3 +356,19 @@ test('duplicate pending requests for one task never launch twice in a scheduler 
   await runRunner({ home, once: true, execute: async () => { calls++; return { status: 'completed' }; } });
   assert.equal(calls, 1);
 });
+
+test('deleting a task collects terminal runtime but preserves live orphan reservations', async t => {
+  const { project, home } = await sandbox(t);
+  await registerProject(project, home);
+  const task = await createTask(project, 'Remove', 'Do it');
+  const id = task.executionRequests![0].requestId;
+  await runRunner({ home, once: true, execute: async () => ({ status: 'completed', threadId: 'finished' }) });
+  await atomicWrite(filesFor(project).tasks, { version: 1, tasks: [] });
+  const runtime = await readRuntime(project);
+  runtime.requests.orphan = { taskId: 'removed-active-task', status: 'running', threadId: 'still-running', startedAt: new Date().toISOString() };
+  await atomicWrite(filesFor(project).runtime, runtime);
+  await runRunner({ home, once: true, execute: async () => { throw new Error('must not dispatch'); } });
+  const after = await readRuntime(project);
+  assert.equal(after.requests[id], undefined);
+  assert.equal(after.requests.orphan.status, 'running');
+});
